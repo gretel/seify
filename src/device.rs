@@ -395,6 +395,30 @@ impl Device<GenericDevice> {
                 }
             }
         }
+        #[cfg(all(feature = "iio", not(target_arch = "wasm32")))]
+        {
+            if driver.is_none() || matches!(driver, Some(Driver::Iio)) {
+                match crate::impls::Iio::open(&args) {
+                    Ok(d) => {
+                        return Ok(Device {
+                            dev: Arc::new(DeviceWrapper { dev: d }),
+                        })
+                    }
+                    Err(Error::NotFound) => {
+                        if driver.is_some() {
+                            return Err(Error::NotFound);
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        #[cfg(not(all(feature = "iio", not(target_arch = "wasm32"))))]
+        {
+            if matches!(driver, Some(Driver::Iio)) {
+                return Err(Error::FeatureNotEnabled);
+            }
+        }
 
         Err(Error::NotFound)
     }

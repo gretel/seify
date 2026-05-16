@@ -29,3 +29,8 @@ pub use soapy::Soapy;
 pub mod hackrfone;
 #[cfg(all(feature = "hackrfone", not(target_arch = "wasm32")))]
 pub use hackrfone::HackRfOne;
+
+#[cfg(all(feature = "iio", not(target_arch = "wasm32")))]
+pub mod iio;
+#[cfg(all(feature = "iio", not(target_arch = "wasm32")))]
+pub use iio::Iio;

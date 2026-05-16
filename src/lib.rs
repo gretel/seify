@@ -58,6 +58,9 @@ pub enum Error {
     #[cfg(all(feature = "hackrfone", not(target_arch = "wasm32")))]
     #[error("Hackrf ({0})")]
     HackRfOne(#[from] seify_hackrfone::Error),
+    #[cfg(all(feature = "iio", not(target_arch = "wasm32")))]
+    #[error("IIO ({0})")]
+    Iio(#[from] industrial_io::Error),
 }
 
 #[cfg(all(feature = "aaronia_http", not(target_arch = "wasm32")))]
@@ -76,6 +79,7 @@ pub enum Driver {
     BladeRf,
     Dummy,
     HackRf,
+    Iio,
     RtlSdr,
     Soapy,
 }
@@ -105,6 +109,9 @@ impl FromStr for Driver {
         }
         if s == "dummy" || s == "Dummy" {
             return Ok(Driver::Dummy);
+        }
+        if s == "iio" {
+            return Ok(Driver::Iio);
         }
         Err(Error::ValueError)
     }
@@ -216,6 +223,19 @@ pub fn enumerate_with_args<A: TryInto<Args>>(a: A) -> Result<Vec<Args>, Error> {
     #[cfg(not(feature = "dummy"))]
     {
         if matches!(driver, Some(Driver::Dummy)) {
+            return Err(Error::FeatureNotEnabled);
+        }
+    }
+
+    #[cfg(all(feature = "iio", not(target_arch = "wasm32")))]
+    {
+        if driver.is_none() || matches!(driver, Some(Driver::Iio)) {
+            devs.append(&mut impls::Iio::probe(&args)?)
+        }
+    }
+    #[cfg(not(all(feature = "iio", not(target_arch = "wasm32"))))]
+    {
+        if matches!(driver, Some(Driver::Iio)) {
             return Err(Error::FeatureNotEnabled);
         }
     }
