@@ -225,16 +225,16 @@ impl DeviceTrait for Iio {
         if channels.len() != 1 {
             return Err(Error::NotSupported);
         }
-        let ch = channels[0];
-        if ch >= self.rx_channels as usize {
+        if channels.len() != 1 {
             return Err(Error::NotSupported);
         }
+        let _ch = channels[0]; // validated by num_channels
         let buffer_size = match args.get::<usize>("buffer_size") {
             Ok(v) => v,
             Err(Error::NotFound) => DEFAULT_BUFFER_SIZE,
             Err(_) => return Err(Error::ValueError),
         };
-        Ok(RxStreamer::new(self.clone(), buffer_size, ch))
+        Ok(RxStreamer::new(self.clone(), buffer_size, self.rx_channels as usize))
     }
 
     fn tx_streamer(&self, channels: &[usize], args: Args) -> Result<Self::TxStreamer, Error> {
@@ -555,12 +555,16 @@ pub struct RxStreamer {
     buffer: Buffer,
     rx_i: Channel,
     rx_q: Channel,
+    rx2_i: Option<Channel>,
+    rx2_q: Option<Channel>,
     i_samples: Vec<i16>,
     q_samples: Vec<i16>,
+    i2_samples: Vec<i16>,
+    q2_samples: Vec<i16>,
     pos: usize,
     buffer_size: usize,
     overflow_count: usize,
-    channel_index: usize,
+    n_channels: usize,
 }
 
 // Buffer is !Send but we manage it in single-thread usage.
@@ -568,23 +572,37 @@ pub struct RxStreamer {
 unsafe impl Send for RxStreamer {}
 
 impl RxStreamer {
-    fn new(dev: Iio, buffer_size: usize, channel_index: usize) -> Self {
-        // Select voltage pair based on channel index
-        let i_name = format!("voltage{}", channel_index * 2);
-        let q_name = format!("voltage{}", channel_index * 2 + 1);
-
+    fn new(dev: Iio, buffer_size: usize, n_channels: usize) -> Self {
+        // Primary RX pair: voltage0 (I) + voltage1 (Q)
         let rx_i = dev
             .rxadc
-            .find_channel(&i_name, IioDir::Input)
-            .unwrap_or_else(|| panic!("{i_name} input channel not found"));
+            .find_channel("voltage0", IioDir::Input)
+            .expect("voltage0 input channel");
         let rx_q = dev
             .rxadc
-            .find_channel(&q_name, IioDir::Input)
-            .unwrap_or_else(|| panic!("{q_name} input channel not found"));
+            .find_channel("voltage1", IioDir::Input)
+            .expect("voltage1 input channel");
         rx_i.enable();
         rx_q.enable();
 
-        // Create DMA buffer
+        // Diversity RX pair: voltage2 (I) + voltage3 (Q) (only in 2R2T mode)
+        let (rx2_i, rx2_q) = if n_channels >= 2 {
+            let rxi = dev
+                .rxadc
+                .find_channel("voltage2", IioDir::Input)
+                .expect("voltage2 input channel for 2R2T");
+            let rxq = dev
+                .rxadc
+                .find_channel("voltage3", IioDir::Input)
+                .expect("voltage3 input channel for 2R2T");
+            rxi.enable();
+            rxq.enable();
+            (Some(rxi), Some(rxq))
+        } else {
+            (None, None)
+        };
+
+        // Create DMA buffer — one buffer for all enabled channels
         let buffer = dev
             .rxadc
             .create_buffer(buffer_size, false)
@@ -595,12 +613,16 @@ impl RxStreamer {
             buffer,
             rx_i,
             rx_q,
+            rx2_i,
+            rx2_q,
             i_samples: Vec::with_capacity(buffer_size),
             q_samples: Vec::with_capacity(buffer_size),
+            i2_samples: Vec::new(),
+            q2_samples: Vec::new(),
             pos: 0,
             buffer_size,
             overflow_count: 0,
-            channel_index,
+            n_channels,
         }
     }
 
@@ -612,6 +634,11 @@ impl RxStreamer {
                 }
                 self.i_samples = self.rx_i.read::<i16>(&self.buffer).map_err(Error::Iio)?;
                 self.q_samples = self.rx_q.read::<i16>(&self.buffer).map_err(Error::Iio)?;
+                // Read diversity pair if available
+                if let (Some(rx2i), Some(rx2q)) = (self.rx2_i.as_ref(), self.rx2_q.as_ref()) {
+                    self.i2_samples = rx2i.read::<i16>(&self.buffer).map_err(Error::Iio)?;
+                    self.q2_samples = rx2q.read::<i16>(&self.buffer).map_err(Error::Iio)?;
+                }
                 self.pos = 0;
                 Ok(self.i_samples.len())
             }
@@ -670,10 +697,10 @@ impl crate::RxStreamer for RxStreamer {
         if buffers.is_empty() {
             return Err(Error::ValueError);
         }
-        let output = &mut buffers[0];
+        let dual = buffers.len() >= 2 && self.n_channels >= 2;
         let mut total = 0;
 
-        while total < output.len() {
+        while total < buffers[0].len() {
             // Refill buffer if we've consumed all samples
             if self.pos >= self.i_samples.len() {
                 let n = self.refill_buffer()?;
@@ -686,7 +713,7 @@ impl crate::RxStreamer for RxStreamer {
             }
 
             // Convert i16 → Complex32 with 12-bit scaling
-            let remaining = output.len() - total;
+            let remaining = buffers[0].len() - total;
             let available = self.i_samples.len().min(self.q_samples.len()) - self.pos;
             let n = remaining.min(available);
 
@@ -694,7 +721,18 @@ impl crate::RxStreamer for RxStreamer {
                 let idx = self.pos + i;
                 let i_val = self.i_samples[idx] as f32 / AD9361_FULLSCALE;
                 let q_val = self.q_samples[idx] as f32 / AD9361_FULLSCALE;
-                output[total + i] = Complex32::new(i_val, q_val);
+                buffers[0][total + i] = Complex32::new(i_val, q_val);
+            }
+
+            if dual {
+                let avail2 = self.i2_samples.len().min(self.q2_samples.len()) - self.pos;
+                let n2 = n.min(avail2);
+                for i in 0..n2 {
+                    let idx = self.pos + i;
+                    let i_val = self.i2_samples[idx] as f32 / AD9361_FULLSCALE;
+                    let q_val = self.q2_samples[idx] as f32 / AD9361_FULLSCALE;
+                    buffers[1][total + i] = Complex32::new(i_val, q_val);
+                }
             }
 
             self.pos += n;
