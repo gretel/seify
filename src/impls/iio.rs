@@ -44,6 +44,8 @@ pub struct Iio {
     tx_sample_rate: Arc<Mutex<f64>>,
     /// Shared TX gain (for TX streamer to read)
     tx_gain: Arc<Mutex<f64>>,
+    /// Number of RX channels detected (1 for 1R1T, 2 for 2R2T)
+    rx_channels: u32,
 }
 
 // Device is !Sync but libiio Context is thread-safe at C level (Arc-based).
@@ -95,12 +97,20 @@ impl Iio {
         let rxadc = ctx.find_device(DEV_LPC_RX).ok_or(Error::NotFound)?;
         let txdac = ctx.find_device(DEV_LPC_TX).ok_or(Error::NotFound)?;
 
+        // Detect RX channel count: voltage2 exists in 2R2T mode
+        let rx_channels: u32 = if rxadc.find_channel("voltage2", IioDir::Input).is_some() {
+            2
+        } else {
+            1
+        };
+
         Ok(Self {
             ctx,
             phy,
             rxadc,
             txdac,
             uri,
+            rx_channels,
             tx_freq: Arc::new(Mutex::new(868_100_000.0)),
             tx_sample_rate: Arc::new(Mutex::new(1_000_000.0)),
             tx_gain: Arc::new(Mutex::new(20.0)),
@@ -202,7 +212,7 @@ impl DeviceTrait for Iio {
 
     fn num_channels(&self, direction: SeifyDir) -> Result<usize, Error> {
         match direction {
-            SeifyDir::Rx => Ok(1),
+            SeifyDir::Rx => Ok(self.rx_channels as usize),
             SeifyDir::Tx => Ok(1),
         }
     }
@@ -212,7 +222,11 @@ impl DeviceTrait for Iio {
     }
 
     fn rx_streamer(&self, channels: &[usize], args: Args) -> Result<Self::RxStreamer, Error> {
-        if channels.len() != 1 || channels[0] != 0 {
+        if channels.len() != 1 {
+            return Err(Error::NotSupported);
+        }
+        let ch = channels[0];
+        if ch >= self.rx_channels as usize {
             return Err(Error::NotSupported);
         }
         let buffer_size = match args.get::<usize>("buffer_size") {
@@ -220,7 +234,7 @@ impl DeviceTrait for Iio {
             Err(Error::NotFound) => DEFAULT_BUFFER_SIZE,
             Err(_) => return Err(Error::ValueError),
         };
-        Ok(RxStreamer::new(self.clone(), buffer_size))
+        Ok(RxStreamer::new(self.clone(), buffer_size, ch))
     }
 
     fn tx_streamer(&self, channels: &[usize], args: Args) -> Result<Self::TxStreamer, Error> {
@@ -529,7 +543,11 @@ impl DeviceTrait for Iio {
 
 /// IIO receive streamer.
 ///
-/// Owns the IIO buffer and channels — must stay in one thread
+/// Each streamer handles one I/Q channel pair:
+/// - channel 0: voltage0 (I) + voltage1 (Q) -- primary RX
+/// - channel 1: voltage2 (I) + voltage3 (Q) -- diversity RX (2R2T mode)
+///
+/// Owns the IIO buffer and channels -- must stay in one thread
 /// (Buffer is !Send/!Sync in industrial-io).
 pub struct RxStreamer {
     #[allow(dead_code)]
@@ -542,6 +560,7 @@ pub struct RxStreamer {
     pos: usize,
     buffer_size: usize,
     overflow_count: usize,
+    channel_index: usize,
 }
 
 // Buffer is !Send but we manage it in single-thread usage.
@@ -549,16 +568,19 @@ pub struct RxStreamer {
 unsafe impl Send for RxStreamer {}
 
 impl RxStreamer {
-    fn new(dev: Iio, buffer_size: usize) -> Self {
-        // Enable RX channels
+    fn new(dev: Iio, buffer_size: usize, channel_index: usize) -> Self {
+        // Select voltage pair based on channel index
+        let i_name = format!("voltage{}", channel_index * 2);
+        let q_name = format!("voltage{}", channel_index * 2 + 1);
+
         let rx_i = dev
             .rxadc
-            .find_channel("voltage0", IioDir::Input)
-            .expect("voltage0 input channel");
+            .find_channel(&i_name, IioDir::Input)
+            .unwrap_or_else(|| panic!("{i_name} input channel not found"));
         let rx_q = dev
             .rxadc
-            .find_channel("voltage1", IioDir::Input)
-            .expect("voltage1 input channel");
+            .find_channel(&q_name, IioDir::Input)
+            .unwrap_or_else(|| panic!("{q_name} input channel not found"));
         rx_i.enable();
         rx_q.enable();
 
@@ -578,6 +600,7 @@ impl RxStreamer {
             pos: 0,
             buffer_size,
             overflow_count: 0,
+            channel_index,
         }
     }
 
